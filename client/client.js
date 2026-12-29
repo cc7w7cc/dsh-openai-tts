@@ -89,7 +89,6 @@ window.__ModuleLoader__.load({
 		// request at a time, in order; a new turn drops the previous queue.
 		const AUTOPLAY_KEY = "dsh-openai-tts:autoPlay";
 		const SPEEDS = ["0.5", "0.75", "1", "1.25", "1.5", "2"];
-		const PARALLEL_CHOICES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 		const STRONG_MARKS = "。！？；!?;\n";
 		const SPEAK_MIN_CHARS = 2;
 
@@ -105,15 +104,33 @@ window.__ModuleLoader__.load({
 			return out;
 		}
 
+		/**
+		 * Markdown/装饰符号 -> 朗读文本。只保留真正要念的字：汉字、假名、谚文、
+		 * 字母、数字，以及句读标点（，。！？；：、和英文 ,.!?;:），其余符号一律丢掉，
+		 * 免得 TTS 把 | - _ # * > → • — 之类当成内容念出来。
+		 */
 		function plainSpeakText(md) {
 			let t = String(md);
+			// 代码块 / 行内代码：保留文字但去掉围栏
 			t = t.replace(/```[\s\S]*?(```|$)/g, " ");
 			t = t.replace(/`([^`]*)`/g, "$1");
+			// 图片整体丢掉，链接留文字
 			t = t.replace(/!\[([^\]]*)\]\([^)]*\)/g, "");
 			t = t.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1");
+			// 强调/删除线标记
 			t = t.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/__([^_]+)__/g, "$1").replace(/~~([^~]+)~~/g, "$1");
-			t = t.replace(/^#{1,6}\s*/gm, "").replace(/^\s*[-*+]\s+/gm, "").replace(/^\s*\d+\.\s+/gm, "");
-			return t.replace(/\s+/g, " ").trim();
+			t = t.replace(/\*([^*\n]+)\*/g, "$1").replace(/_([^_\n]+)_/g, "$1");
+			// 行首列表/标题/引用标记
+			t = t.replace(/^#{1,6}\s*/gm, "").replace(/^\s*[-*+]\s+/gm, "").replace(/^\s*\d+\.\s+/gm, "").replace(/^\s*>\s?/gm, "");
+			// HTML 标签、表格分隔线（| --- |）
+			t = t.replace(/<[^>]+>/g, " ");
+			t = t.replace(/^\s*\|?[\s:|-]{3,}\|?\s*$/gm, " ");
+			// 剩余的行内符号：只留中文、英文数字、句读标点
+			t = t.replace(/[^\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7afA-Za-z0-9\s,.;:!?、。，！？；：]/g, " ");
+			// 把“标点+空格”整理成正常句子
+			t = t.replace(/\s*([,.;:!?、。，！？；：])\s*/g, "$1");
+			t = t.replace(/\s+/g, " ").trim();
+			return t;
 		}
 
 		function boundaryAfter(text, from) {
@@ -123,17 +140,23 @@ window.__ModuleLoader__.load({
 			return -1;
 		}
 
-		// Parallel synthesis queue: every finished sentence is sent right away,
-		// up to SPEAK_CONCURRENCY requests in flight at once. Responses carry a
-		// sequence number and are chained in sentence order, so the audio always
-		// plays in the order the model wrote the text even when a later sentence
-		// comes back faster than an earlier one.
-		// Concurrency for the streaming auto-speak: the user picks 1..10 requests
-		// in flight; the host settings carry it as the number `parallel`.
-		let speakParallel = 3; // host settings correct this on startup
-		function speakConcurrency() { return Math.min(10, Math.max(1, Math.round(Number(speakParallel) || 1))); }
-		const speakState = { ctx: null, endTime: 0, sources: [], generation: 0, nextSeq: 1, seqCounter: 1, inflight: 0, pending: new Map(), queue: [], flushTimer: null };
+		// Synthesis queue: sentences are sent one at a time, each carrying a
+		// sequence number so the audio always plays in the order the model wrote
+		// the text. One request at a time. The backend serializes on the GPU, so
+		// extra requests in flight buy no throughput — a measured 6-way batch took
+		// the same wall time as sending the six sentences back to back. Dispatching
+		// on demand also gets the next sentence started the moment the previous one
+		// is in hand.
+		const SPEAK_CONCURRENCY = 1;
+		const speakState = { ctx: null, endTime: 0, sources: [], generation: 0, nextSeq: 1, seqCounter: 1, inflight: 0, pending: new Map(), queue: [], flushTimer: null, target: null };
+		// Turn the user silenced (by starting the official reading, or by clicking
+		// its button while our audio played): its remaining sentences stay silent.
+		let mutedTurn = null;
 
+		function silenceTurn() {
+			if (speakState.target !== null) mutedTurn = { sessionId: speakState.target.sessionId, turn: speakState.target.turn };
+			stopSpeakAudio();
+		}
 		function stopSpeakAudio() {
 			speakState.generation++;
 			speakState.inflight = 0;
@@ -148,16 +171,89 @@ window.__ModuleLoader__.load({
 			speakState.endTime = 0;
 		}
 
+		/** Whether our own auto-speak pipeline still has audio queued or playing. */
+		function isSpeakActive() {
+			return speakState.sources.length > 0 || speakState.inflight > 0
+				|| speakState.queue.length > 0 || speakState.pending.size > 0;
+		}
+
+		/**
+		 * Is the official reader sounding right now? Any read-aloud button that left
+		 * `idle` belongs to the official Reader, which knows nothing about our
+		 * streaming playback. Our own audio must never start while it plays, or the
+		 * two overlap — that is the double-sound report.
+		 */
+		function officialReadActive() {
+			if (typeof document === "undefined") return false;
+			const buttons = document.querySelectorAll("button[data-read-aloud]");
+			for (let i = 0; i < buttons.length; i++) {
+				if (buttons[i].getAttribute("data-read-aloud") !== "idle") return true;
+			}
+			return false;
+		}
+
+		/**
+		 * Hand the audio over to the official reader instead of letting two plays overlap.
+		 *
+		 * The official control is a closed component: its button only knows the
+		 * official Reader, so while our own streaming audio plays it still shows
+		 * "not playing". The click must therefore do two things at once — drop our
+		 * own playback for the rest of the turn AND let the official reader start —
+		 * so the listener keeps sounding, now under a button that shows it:
+		 *
+		 *  1. a capture-phase click on `button[data-read-aloud]` silences our turn
+		 *     but the event continues, so the official Reader starts normally;
+		 *  2. an attribute watch silences our turn the moment the official control
+		 *     leaves `idle` by any other route (keyboard, tooltip, etc.).
+		 */
+		function installReadAloudInterlock() {
+			if (typeof document === "undefined") return () => {};
+
+			const onClick = (event) => {
+				const target = event.target;
+				if (target === null || typeof target.closest !== "function") return;
+				if (target.closest("button[data-read-aloud]") === null) return;
+				// Hand over: stop our own streaming playback for this turn, then let
+				// the click through so the official reader speaks the same reply. The
+				// listener keeps hearing speech and the button finally shows playing.
+				silenceTurn();
+			};
+			document.addEventListener("click", onClick, true);
+
+			const watched = new WeakMap();
+			const observer = new MutationObserver((records) => {
+				for (const record of records) {
+					const node = record.target;
+					if (!(node instanceof HTMLElement)) continue;
+					if (!node.hasAttribute("data-read-aloud")) continue;
+					const phase = node.getAttribute("data-read-aloud");
+					const previous = watched.get(node);
+					watched.set(node, phase);
+					if (previous === phase) continue;
+					if (phase !== "idle") silenceTurn();
+				}
+			});
+			observer.observe(document.body, {
+				subtree: true, attributes: true, attributeFilter: ["data-read-aloud"],
+			});
+
+			return () => {
+				document.removeEventListener("click", onClick, true);
+				observer.disconnect();
+			};
+		}
+
 		function enqueuePcm(base64, sampleRate) {
+			// Re-check at play time, not only at enqueue time: the official reader may
+			// have started for another message while this segment was in flight.
+			if (officialReadActive()) { silenceTurn(); return; }
 			const bytes = decodeBase64(base64);
 			if (bytes.length < 2) return;
 			const AudioCtor = window.AudioContext || window.webkitAudioContext;
 			if (!AudioCtor) return;
 			if (speakState.ctx === null) speakState.ctx = new AudioCtor();
 			const ctx = speakState.ctx;
-			// A browser creates an AudioContext without a user gesture in the
-			// `suspended` state, which is silent: ask it to resume, and the
-			// first pointer/key event installed below unlocks it for good.
+			// A context born without a user gesture starts suspended: try once.
 			if (ctx.state === "suspended" && typeof ctx.resume === "function") {
 				try { ctx.resume(); } catch (e) {}
 			}
@@ -236,8 +332,7 @@ window.__ModuleLoader__.load({
 		/** Start queued sentences while the in-flight count is below the limit. */
 		function pumpSpeakQueue(generation) {
 			if (generation !== speakState.generation) return;
-			const limit = speakConcurrency();
-			while (speakState.inflight < limit && speakState.queue.length > 0) {
+			while (speakState.inflight < SPEAK_CONCURRENCY && speakState.queue.length > 0) {
 				const job = speakState.queue.shift();
 				speakState.inflight++;
 				void runSpeakRequest(job.text, job.seq, generation);
@@ -246,6 +341,9 @@ window.__ModuleLoader__.load({
 
 		function speakSentence(text, generation) {
 			if (generation !== speakState.generation || !autoPlayEnabled) return;
+			if (mutedTurn !== null) return;
+			// The official reader owns the output while it plays: stay silent.
+			if (officialReadActive()) { mutedTurn = speakState.target; return; }
 			if (typeof text !== "string" || text.trim().length === 0) return;
 			if (speakState.queue === undefined) speakState.queue = [];
 			const seq = speakState.seqCounter++;
@@ -264,6 +362,17 @@ window.__ModuleLoader__.load({
 		function AutoSpeakHost({ useChat, sessionId }) {
 			const partial = useChat((s) => s && s.legacy ? s.legacy.partial : null);
 			const ref = react.useRef({ session: null, turn: null, step: null, raw: "", offset: 0 });
+			// The player lives outside this component (module state), so leaving the
+			// session must stop it explicitly: the Session-scoped seat is re-bound
+			// rather than kept, and nothing else would silence the queue.
+			const boundSession = react.useRef(sessionId);
+			react.useEffect(() => {
+				if (boundSession.current === sessionId) return;
+				boundSession.current = sessionId;
+				mutedTurn = null;
+				stopSpeakAudio();
+			}, [sessionId]);
+			react.useEffect(() => () => { stopSpeakAudio(); }, []);
 			react.useEffect(() => {
 				const st = ref.current;
 				if (!partial) {
@@ -279,12 +388,14 @@ window.__ModuleLoader__.load({
 				// A new turn (or session) drops whatever is still queued from the last one.
 				if (st.session !== sessionId || st.turn !== partial.turn) {
 					if (st.session !== null) stopSpeakAudio();
+					mutedTurn = null;
 					st.session = sessionId;
 					st.turn = partial.turn;
 					st.step = null;
 					st.raw = "";
 					st.offset = 0;
 				}
+				speakState.target = { sessionId, turn: partial.turn };
 				if (st.step !== partial.step) {
 					st.step = partial.step;
 					st.raw = "";
@@ -309,7 +420,7 @@ window.__ModuleLoader__.load({
 			const [voices, setVoices] = react.useState([]);
 			const [models, setModels] = react.useState([]);
 			const [autoPlay, setAutoPlay] = react.useState(false);
-			const [parallel, setParallel] = react.useState("3");
+
 			const [apiKeySet, setApiKeySet] = react.useState(false);
 			const [ready, setReady] = react.useState(false);
 			const [loading, setLoading] = react.useState(true);
@@ -330,9 +441,6 @@ window.__ModuleLoader__.load({
 				if (Array.isArray(s.models) && s.models.length > 0) setModels(s.models);
 				if (Array.isArray(s.voices) && s.voices.length > 0) setVoices(s.voices);
 				setAutoPlay(s.autoPlay === true);
-				const pv = typeof s.parallel === "number" ? s.parallel : (s.parallel === false ? 1 : 3);
-				setParallel(String(pv));
-				speakParallel = pv;
 				setApiKeySet(s.apiKeySet === true);
 				setReady(s.ready === true);
 				if (typeof s.endpoint === "string") setLastEndpoint(s.endpoint);
@@ -375,7 +483,6 @@ window.__ModuleLoader__.load({
 						voice: form.voice,
 						speed: Number(form.speed),
 						autoPlay,
-						parallel: Number(parallel),
 					});
 					if (res.ok) {
 						applySettings(res.data.settings);
@@ -461,14 +568,6 @@ window.__ModuleLoader__.load({
 								selectField("model", "模型 (model)", models, "保存后自动扫描模型"),
 								selectField("voice", "音色 (voice)", voices, "保存后自动扫描音色"),
 								selectField("speed", "语速 (speed)", SPEEDS, "")),
-							h("div", { className: "ot-row" },
-								h("label", { className: "ot-label" }, "并行合成（同时请求句数，1–10）"),
-								h("select", {
-									className: "ot-select",
-									value: parallel,
-									disabled: busy !== "" || loading,
-									onChange: (ev) => { setParallel(ev.target.value); speakParallel = Number(ev.target.value); },
-								}, PARALLEL_CHOICES.map((n) => h("option", { key: n, value: String(n) }, n === 1 ? "1（串行）" : String(n))))),
 							h("label", { className: "ot-check" },
 								h("input", {
 									type: "checkbox",
@@ -508,28 +607,11 @@ window.__ModuleLoader__.load({
 				.then((data) => {
 					if (data && data.ok && data.settings) {
 						autoPlayEnabled = data.settings.autoPlay === true;
-						speakParallel = typeof data.settings.parallel === "number" ? data.settings.parallel : 3;
 						try { window.localStorage.setItem(AUTOPLAY_KEY, autoPlayEnabled ? "1" : "0"); } catch (e) {}
 					}
 				})
 				.catch(() => {});
-			// Browser autoplay policy: an AudioContext created outside a user gesture
-			// starts suspended. The first pointer/key event resumes it (and any
-			// context made later), so streaming speech becomes audible.
-			ctx.effect(() => {
-				if (typeof document === "undefined") return () => {};
-				const unlock = () => {
-					if (speakState.ctx !== null && speakState.ctx.state === "suspended") {
-						try { speakState.ctx.resume(); } catch (e) {}
-					}
-				};
-				document.addEventListener("pointerdown", unlock, true);
-				document.addEventListener("keydown", unlock, true);
-				return () => {
-					document.removeEventListener("pointerdown", unlock, true);
-					document.removeEventListener("keydown", unlock, true);
-				};
-			}, "openai-tts: audio unlock");
+			ctx.effect(() => installReadAloudInterlock(), "openai-tts: read-aloud interlock");
 			ctx.inject(["slots"], (scope) => {
 				if (!scope || !scope.slots || typeof scope.slots.inject !== "function") return;
 				scope.slots.inject("settings.section", () => scope.slots.register(
