@@ -1,0 +1,53 @@
+{
+  "name": "dsh-openai-tts",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "DeepSeek Harness 插件：用 OpenAI 兼容的 /v1/audio/speech 接口做 TTS，让官方朗读（听筒）按钮可用",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./client/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "client",
+    "cordis.patch.yml",
+    "locale",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cc7w7cc/dsh-openai-tts.git"
+  },
+  "homepage": "https://github.com/cc7w7cc/dsh-openai-tts#readme",
+  "bugs": {
+    "url": "https://github.com/cc7w7cc/dsh-openai-tts/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "tts",
+    "openai",
+    "audio-speech"
+  ]
+}

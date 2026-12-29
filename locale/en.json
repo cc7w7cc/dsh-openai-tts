@@ -1,0 +1,3 @@
+{
+  "meta": { "title": "OpenAI TTS read-aloud", "description": "Synthesizes speech with an OpenAI-compatible /v1/audio/speech endpoint so the official read-aloud button works. Fill in the endpoint, API key, model, and voice on the plugin settings page, press Test to confirm audio, then use the read-aloud control on any reply." }
+}

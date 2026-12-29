@@ -1,0 +1,17 @@
+# dsh-openai-tts — 把 OpenAI 兼容的 /v1/audio/speech 注册为一个 TTS provider，
+# 并把 text-to-speech 的默认 provider 指到它，官方 read-aloud（听筒）按钮即可朗读。
+- insert:
+    - id: openai-tts
+      name: dsh-openai-tts
+      config:
+        baseUrl: ''
+        apiKey: ''
+        model: tts-1
+        voice: alloy
+        voices: [alloy, echo, fable, onyx, nova, shimmer]
+        idleTimeoutMs: 30000
+# 覆盖 @deepseek-ai/dsh-read-aloud-bundle 插入的 text-to-speech 行：
+# config 是整体替换（不合并），所以只写这一行需要的字段。
+- id: text-to-speech
+  config:
+    defaultProvider: openai-tts
