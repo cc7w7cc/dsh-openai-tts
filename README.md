@@ -18,8 +18,9 @@
   标准 OpenAI 没有），把结果写回配置并填进下拉框，不需要手填。
 - **测试**按钮：合成一句「你好，这是 OpenAI TTS 的试听。」并立即播放。
 - **流式自动朗读**：回复还在生成时就按句末标点切句，一句完成立刻送
-  `POST /openai-tts/speak` 合成并排队播放；`/speak` 支持最多 N 路并行（设置里的 1–10），
-  音频仍按原文顺序无缝衔接。自动朗读受浏览器自动播放策略影响，页面首次点击/按键后会解锁音频。
+  `POST /openai-tts/speak` 合成并播放，**一次一句按需派发**——实测后端 GPU 串行，
+  多路并发不省时间。自动朗读与官方听筒互斥：官方在播时我方不出声；点听筒则静音
+  本回合剩余句子并把声音交给官方。切换会话、卸载插件都会立即停止播放。
 
 ## 用法
 
@@ -57,6 +58,9 @@ POST <apiRoot>/audio/speech
 - 如果接口忽略 `pcm` 而返回 WAV，插件会解析 RIFF 头并把 `data` 段解成同样的 PCM；
   其他格式会直接报错而不是放出杂音。
 - `speed` 作为 OpenAI 兼容字段随请求发送（仅当 ≠ 1 时）。
+- **采样率自动探测**：默认请求 `response_format: "wav"` 并从 RIFF 头读取真实采样率
+  （GPT-SoVITS 常为 48 kHz）；启动与保存设置时各探测一次写入 `sampleRate`，
+  按 24 kHz 播放 48 kHz 音频会变成半速，这一项避免该问题。
 - 401/403 → `api-key-invalid`，402 → `quota-exceeded`，404 → `service-unavailable`，
   429/503 → `rate-limited`，408/504 → `timeout`，400/413 → `text-rejected`，其余 → `service-error`。
 
