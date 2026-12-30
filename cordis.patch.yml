@@ -10,8 +10,17 @@
         voice: alloy
         voices: [alloy, echo, fable, onyx, nova, shimmer]
         idleTimeoutMs: 30000
-# 覆盖 @deepseek-ai/dsh-read-aloud-bundle 插入的 text-to-speech 行：
-# config 是整体替换（不合并），所以只写这一行需要的字段。
-- id: text-to-speech
-  config:
-    defaultProvider: openai-tts
+# 官方朗读的 4 个 entry 平时由 @deepseek-ai/dsh-read-aloud-bundle 插入。那个 bundle
+# 关掉以后，扬声器按钮（dsh-client-ui-read-aloud）、分段/播放（dsh-read-aloud）和
+# 合成注册表（dsh-text-to-speech）会一起被撤掉，provider 也就无处可挂 —— 表现就是
+# 「关了官方朗读，按钮消失」。这里自己把这三个 entry 插进去，并把默认 provider 指向
+# openai-tts，于是无论官方 bundle 是开是关，按钮都在、声音都走本插件。
+- insert:
+    - id: text-to-speech
+      name: '@deepseek-ai/dsh-text-to-speech'
+      config:
+        defaultProvider: openai-tts
+    - id: read-aloud
+      name: '@deepseek-ai/dsh-read-aloud'
+    - id: ui-read-aloud
+      name: '@deepseek-ai/dsh-client-ui-read-aloud'
