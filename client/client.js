@@ -427,6 +427,7 @@ window.__ModuleLoader__.load({
 			const [busy, setBusy] = react.useState("");
 			const [msg, setMsg] = react.useState(null);
 			const [lastEndpoint, setLastEndpoint] = react.useState("");
+			const [scanNotes, setScanNotes] = react.useState([]);
 			const playerRef = react.useRef(null);
 
 			const applySettings = (s) => {
@@ -444,6 +445,7 @@ window.__ModuleLoader__.load({
 				setApiKeySet(s.apiKeySet === true);
 				setReady(s.ready === true);
 				if (typeof s.endpoint === "string") setLastEndpoint(s.endpoint);
+				if (Array.isArray(s.scanNotes)) setScanNotes(s.scanNotes);
 				// Keep the DOM autoplay watcher in step with the saved setting.
 				autoPlayEnabled = s.autoPlay === true;
 				if (!autoPlayEnabled) stopSpeakAudio();
@@ -591,6 +593,12 @@ window.__ModuleLoader__.load({
 									ready ? "TTS 就绪" : "未就绪")),
 							msg ? h("p", { className: "ot-msg " + (msg.ok ? "ot-ok" : "ot-err") }, msg.text) : null,
 							lastEndpoint ? h("p", { className: "ot-msg ot-mut" }, `实际请求端点：${lastEndpoint}`) : null,
+							scanNotes.length > 0
+								? h("div", { className: "ot-msg ot-mut" },
+									"扫描过程：",
+									h("ul", { style: { margin: "4px 0 0", paddingLeft: "18px" } },
+										scanNotes.map((note, i) => h("li", { key: i }, note))))
+								: null,
 							h("p", { className: "ot-hint" },
 								"保存后会自动向接口的 /models 和 /voices 扫描模型与音色，下拉框里就是可用值。测试会合成一句“你好，这是 OpenAI TTS 的试听。”并立即播放。勾选「新回复自动朗读」后，每条新回复会用你选的音色自动朗读。"))));
 		}
